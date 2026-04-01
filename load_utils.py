@@ -19,10 +19,28 @@ from .inference.model.t5_gemma.t5_gemma_model import  get_t5_gemma_embedding,get
 node_cr_path_ = os.path.dirname(os.path.abspath(__file__))
  
 
+def _resolve_diffusion_model_path(model_name):
+    if model_name in (None, "none"):
+        return None
+
+    model_path = folder_paths.get_full_path("diffusion_models", model_name)
+    if model_path is not None:
+        return model_path
+
+    for model_root in folder_paths.get_folder_paths("diffusion_models"):
+        candidate = os.path.join(model_root, model_name)
+        if os.path.isdir(candidate) and os.path.exists(os.path.join(candidate, "model.safetensors.index.json")):
+            return candidate
+        nested_candidate = os.path.normpath(candidate)
+        if os.path.isdir(nested_candidate) and os.path.exists(os.path.join(nested_candidate, "model.safetensors.index.json")):
+            return nested_candidate
+    return None
+
+
 def load_model( dit,sr_dit,gguf,sr_gguf):
-    dit_path=folder_paths.get_full_path("diffusion_models", dit) if dit != "none" else None
+    dit_path=_resolve_diffusion_model_path(dit)
     gguf_path=folder_paths.get_full_path("gguf", gguf) if gguf != "none" else None 
-    sr_dit_path=folder_paths.get_full_path("diffusion_models", sr_dit) if sr_dit != "none" else None
+    sr_dit_path=_resolve_diffusion_model_path(sr_dit)
     sr_gguf_path=folder_paths.get_full_path("gguf", sr_gguf) if sr_gguf != "none" else None
     model=load_magihuman(dit_path,gguf_path,sr_dit_path,sr_gguf_path)
     model.infer_mode="sr" if sr_gguf_path is not None or sr_dit_path is not None else "base"
@@ -96,6 +114,11 @@ def en_decoder_video(vae,latent):
 
 def get_latents(vae,image,audio_vae,audio,width,height,sr_width,sr_height,device,seconds,):
     if image is not None and vae is not None:
+        if getattr(getattr(vae, "model", None), "use_turbo_vae", False):
+            raise ValueError(
+                "Turbo-VAE is decode-only in this MagiHuman workflow. "
+                "Use the regular VAE for image-to-video input encoding, or disconnect the image input for text-to-video."
+            )
         br_image=nomarl_upscale(image, width, height)
         br_image = encode_image_w(vae,br_image, height, width,device,torch.bfloat16)
         if sr_width>0 and sr_height>0:
@@ -116,6 +139,12 @@ def get_latents(vae,image,audio_vae,audio,width,height,sr_width,sr_height,device
 
 def decoder_audio(audio_vae,audio_latents,device):
     latent_audio=audio_latents["samples"].to(torch.bfloat16)
+    if latent_audio.ndim != 3:
+        raise ValueError(
+            f"MagiHuman_DECO_AUDIO expected audio latents shaped like [batch, frames, channels], "
+            f"but received {tuple(latent_audio.shape)}. "
+            "This usually means the node is wired to the video 'latent' output instead of the 'audio_latents' output."
+        )
     latent_audio = latent_audio.squeeze(0)
     audio_output = audio_vae.decode(latent_audio.T)
     audio_output_np = audio_output.squeeze(0).T.cpu().float().numpy()

@@ -26,6 +26,21 @@ if not os.path.exists(weigths_gguf_current_path):
 folder_paths.add_model_folder_path("gguf", weigths_gguf_current_path) #  gguf dir
 
 
+def _list_diffusion_model_options():
+    options = set()
+    for model_root in folder_paths.get_folder_paths("diffusion_models"):
+        if not os.path.isdir(model_root):
+            continue
+        for entry in os.scandir(model_root):
+            if entry.is_file():
+                options.add(entry.name)
+        for root, dirs, _files in os.walk(model_root):
+            index_path = os.path.join(root, "model.safetensors.index.json")
+            if os.path.exists(index_path):
+                options.add(os.path.relpath(root, model_root))
+    return ["none"] + sorted(options)
+
+
 class MagiHuman_SM_Model(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -34,8 +49,8 @@ class MagiHuman_SM_Model(io.ComfyNode):
             display_name="MagiHuman_SM_Model",
             category="MagiHuman_SM",
             inputs=[
-                io.Combo.Input("dit",options= ["none"] + folder_paths.get_filename_list("diffusion_models") ),
-                io.Combo.Input("sr_dit",options= ["none"] + folder_paths.get_filename_list("diffusion_models") ),
+                io.Combo.Input("dit",options=_list_diffusion_model_options()),
+                io.Combo.Input("sr_dit",options=_list_diffusion_model_options()),
                 io.Combo.Input("gguf",options= ["none"] + folder_paths.get_filename_list("gguf")),
                 io.Combo.Input("sr_gguf",options= ["none"] + folder_paths.get_filename_list("gguf")),
             ],

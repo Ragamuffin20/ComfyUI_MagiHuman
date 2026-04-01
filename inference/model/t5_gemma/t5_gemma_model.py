@@ -6,8 +6,10 @@ import torch
 from transformers import AutoTokenizer
 try :
     from transformers.models.t5gemma.modeling_t5gemma import T5GemmaEncoderModel,T5GemmaConfig
+    from transformers.models.t5gemma.configuration_t5gemma import T5GemmaModuleConfig
 except:
     from transformers.models.t5gemma import T5GemmaEncoderModel
+    from transformers.models.t5gemma.configuration_t5gemma import T5GemmaConfig, T5GemmaModuleConfig
 from transformers import AutoModel, AutoTokenizer,AutoConfig
 from safetensors.torch import load_file
 from ...common import CPUOffloadWrapper, get_arch_memory
@@ -16,16 +18,74 @@ from contextlib import nullcontext
 from accelerate import init_empty_weights
 from diffusers.utils import is_accelerate_available
 
+
+def _build_t5gemma_9b_encoder_config() -> T5GemmaConfig:
+    layer_types = ["sliding_attention" if i % 2 == 0 else "full_attention" for i in range(42)]
+    encoder_cfg = T5GemmaModuleConfig(
+        vocab_size=256000,
+        hidden_size=3584,
+        intermediate_size=14336,
+        num_hidden_layers=42,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=256,
+        hidden_activation="gelu_pytorch_tanh",
+        max_position_embeddings=8192,
+        initializer_range=0.02,
+        rms_norm_eps=1e-6,
+        use_cache=True,
+        pad_token_id=0,
+        eos_token_id=1,
+        bos_token_id=2,
+        tie_word_embeddings=True,
+        rope_theta=10000.0,
+        attention_bias=False,
+        attention_dropout=0.0,
+        query_pre_attn_scalar=256,
+        sliding_window=4096,
+        layer_types=layer_types,
+        final_logit_softcapping=30.0,
+        attn_logit_softcapping=50.0,
+    )
+    decoder_cfg = T5GemmaModuleConfig(
+        vocab_size=256000,
+        hidden_size=3584,
+        intermediate_size=14336,
+        num_hidden_layers=42,
+        num_attention_heads=16,
+        num_key_value_heads=8,
+        head_dim=256,
+        hidden_activation="gelu_pytorch_tanh",
+        max_position_embeddings=8192,
+        initializer_range=0.02,
+        rms_norm_eps=1e-6,
+        use_cache=True,
+        pad_token_id=0,
+        eos_token_id=1,
+        bos_token_id=2,
+        tie_word_embeddings=True,
+        rope_theta=10000.0,
+        attention_bias=False,
+        attention_dropout=0.0,
+        query_pre_attn_scalar=256,
+        sliding_window=4096,
+        layer_types=layer_types,
+        final_logit_softcapping=30.0,
+        attn_logit_softcapping=50.0,
+    )
+    return T5GemmaConfig(encoder=encoder_cfg, decoder=decoder_cfg, is_encoder_decoder=False, vocab_size=256000)
+
 class T5GemmaEncoder:
     def __init__(self, model_path: str,gguf_path, device: str, weight_dtype: torch.dtype,repo):
         self.device = device
         self.tokenizer = AutoTokenizer.from_pretrained(repo)
-        ctx = init_empty_weights if is_accelerate_available() else nullcontext
+        meta_ctx = init_empty_weights if is_accelerate_available() else nullcontext
         self.gguf_mode=False    
         if model_path is not None:
             if os.path.isfile(model_path):
-                configs=T5GemmaConfig.from_pretrained(repo,is_encoder_decoder=False,model_type=weight_dtype,ignore_mismatched_sizes=True,low_cpu_mem_usage=False)
-                with ctx():
+                # Build a real module for local safetensors checkpoints so CPU offload can move it normally.
+                configs=_build_t5gemma_9b_encoder_config()
+                with nullcontext():
                     model = T5GemmaEncoderModel(configs)
                 model_dict=load_file(model_path)
                 model_dict={k.replace("model.", ""): v for k, v in model_dict.items()}
@@ -43,8 +103,8 @@ class T5GemmaEncoder:
                 )
             self.model = CPUOffloadWrapper(model, is_cpu_offload=env_is_true("CPU_OFFLOAD") or get_arch_memory() <= 48)
         elif gguf_path is not None:
-            configs=T5GemmaConfig.from_pretrained(repo,is_encoder_decoder=False,model_type=weight_dtype,ignore_mismatched_sizes=True,low_cpu_mem_usage=False)
-            with ctx():
+            configs=_build_t5gemma_9b_encoder_config()
+            with meta_ctx():
                 self.model = T5GemmaEncoderModel(configs)
             g_dict=load_gguf_checkpoint(gguf_path)
             #print(weight_dtype,"########weight_dtype")

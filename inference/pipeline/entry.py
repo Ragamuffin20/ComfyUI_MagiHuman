@@ -27,7 +27,7 @@ def load_magihuman(dit_path,gguf_path,sr_dit_path,sr_gguf_path): # Load MAGIHuma
     config.engine_config.load=dit_path
     config.evaluation_config.use_sr_model=True if sr_dit_path is not None else False
     config.evaluation_config.sr_model_path=sr_dit_path 
-    is_distill=True if "distill" in dit_path  else False
+    is_distill = bool(dit_path and "distill" in dit_path)
     pipeline = MagiPipeline(None, config.evaluation_config,config,is_distill)
     return pipeline
 

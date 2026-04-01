@@ -19,6 +19,7 @@ from typing import Any, Callable, List, Optional, Tuple
 import gc
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from einops import rearrange, repeat
 from ...common import Modality, VarlenHandler, is_hopper_arch
 from ...infra.parallelism import ulysses_scheduler
@@ -376,7 +377,8 @@ class ElementWiseFourierEmbed(nn.Module):
         coords_xyz = coords_xyz - centers  # [L,3]
 
         # Project to frequency bands in one shot: [L,3,B]
-        proj = coords_xyz.unsqueeze(-1) * scales.unsqueeze(-1) * self.bands
+        bands = self.bands.to(device=coords_xyz.device, dtype=coords_xyz.dtype)
+        proj = coords_xyz.unsqueeze(-1) * scales.unsqueeze(-1) * bands
 
         # Compute sin & cos and concatenate
         sin_proj = proj.sin()  # [L,3,B]
@@ -428,7 +430,8 @@ class MultiModalityRMSNorm(nn.Module):
         original_dtype = x.dtype
         t = self.rms(x)
 
-        weight_chunked = self.weight.chunk(self.num_modality, dim=0)
+        weight = self.weight.to(device=t.device, dtype=t.dtype)
+        weight_chunked = weight.chunk(self.num_modality, dim=0)
         t_list = modality_dispatcher.dispatch(t)
         for i in range(self.num_modality):
             t_list[i] = t_list[i] * (weight_chunked[i] + 1)
@@ -439,7 +442,8 @@ class MultiModalityRMSNorm(nn.Module):
     def forward_single_expert(self, x: torch.Tensor, modality_dispatcher: Optional[ModalityDispatcher] = None) -> torch.Tensor:
         t, original_dtype = x.float(), x.dtype
         t = t * torch.rsqrt(torch.mean(t**2, dim=-1, keepdim=True) + self.eps)
-        return (t * (self.weight + 1)).to(original_dtype)
+        weight = self.weight.to(device=t.device, dtype=t.dtype)
+        return (t * (weight + 1)).to(original_dtype)
 
 
 class _BF16ComputeLinear(torch.autograd.Function):
@@ -455,13 +459,13 @@ class _BF16ComputeLinear(torch.autograd.Function):
         # Convert input to specified input data type
         input_cast = input.to(compute_dtype)
         # Convert weight to computation data type
-        weight_cast = weight.to(compute_dtype)
+        weight_cast = weight.to(device=input_cast.device, dtype=compute_dtype)
         # Perform linear operation
         output = torch.matmul(input_cast, weight_cast.t())
 
         # Add bias if present
         if bias is not None:
-            bias_cast = bias.to(compute_dtype)
+            bias_cast = bias.to(device=input_cast.device, dtype=compute_dtype)
             output = output + bias_cast
         else:
             bias_cast = None
@@ -541,6 +545,24 @@ def create_linear(
 
 HAS_MAGI_ATTENTION = importlib.util.find_spec("magi_attention") is not None
 HAS_FA3 = importlib.util.find_spec("flash_attn_interface") is not None
+HAS_FA2 = importlib.util.find_spec("flash_attn") is not None
+
+
+def _sdpa_attn(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor) -> torch.Tensor:
+    # Convert [B, S, H, D] -> [B, H, S, D] for PyTorch SDPA, then restore.
+    q = query.permute(0, 2, 1, 3)
+    k = key.permute(0, 2, 1, 3)
+    v = value.permute(0, 2, 1, 3)
+    if q.shape[1] != k.shape[1]:
+        if q.shape[1] % k.shape[1] != 0:
+            raise RuntimeError(
+                f"Cannot broadcast grouped attention heads: q has {q.shape[1]} heads, k has {k.shape[1]} heads."
+            )
+        repeat_factor = q.shape[1] // k.shape[1]
+        k = k.repeat_interleave(repeat_factor, dim=1)
+        v = v.repeat_interleave(repeat_factor, dim=1)
+    out = F.scaled_dot_product_attention(q, k, v)
+    return out.permute(0, 2, 1, 3).contiguous()
 
 
 @magi_register_custom_op(name="infra::flash_attn_func", is_subgraph_boundary=True)
@@ -549,10 +571,12 @@ def flash_attn_func(query: torch.Tensor, key: torch.Tensor, value: torch.Tensor)
         from flash_attn_interface import flash_attn_func as fa3_flash_attn_func
 
         return fa3_flash_attn_func(query, key, value)
-    else:
+    elif HAS_FA2:
         from flash_attn.flash_attn_interface import flash_attn_func as fa2_flash_attn_func
 
         return fa2_flash_attn_func(query, key, value)
+    else:
+        return _sdpa_attn(query, key, value)
 
 
 def _split_q_range_with_no_overlap(
@@ -582,20 +606,32 @@ def _flash_attn_with_correction(
     output = torch.zeros_like(query)
     output_lse = torch.zeros((query.shape[0], query.shape[1]), dtype=torch.float32, device=query.device)
 
-    from flash_attn.flash_attn_interface import flash_attn_func
-
     for q_range, k_ranges in zip(q_ranges, k_range_list):
         q_start, q_end = q_range
         qo_out, qo_lse = None, None
         for k_range in k_ranges:
             k_start, k_end = k_range
-            cur_qo_out, cur_qo_lse, _ = flash_attn_func(
-                query[q_start:q_end].unsqueeze(0),
-                key[k_start:k_end].unsqueeze(0),
-                value[k_start:k_end].unsqueeze(0),
-                return_attn_probs=True,
-            )
-            cur_qo_out, cur_qo_lse = cur_qo_out.squeeze(0), cur_qo_lse.squeeze(0)
+            if HAS_FA2:
+                from flash_attn.flash_attn_interface import flash_attn_func
+
+                cur_qo_out, cur_qo_lse, _ = flash_attn_func(
+                    query[q_start:q_end].unsqueeze(0),
+                    key[k_start:k_end].unsqueeze(0),
+                    value[k_start:k_end].unsqueeze(0),
+                    return_attn_probs=True,
+                )
+                cur_qo_out, cur_qo_lse = cur_qo_out.squeeze(0), cur_qo_lse.squeeze(0)
+            else:
+                cur_qo_out = _sdpa_attn(
+                    query[q_start:q_end].unsqueeze(0),
+                    key[k_start:k_end].unsqueeze(0),
+                    value[k_start:k_end].unsqueeze(0),
+                ).squeeze(0)
+                cur_qo_lse = torch.zeros(
+                    (cur_qo_out.shape[0], cur_qo_out.shape[1]),
+                    dtype=torch.float32,
+                    device=cur_qo_out.device,
+                )
 
             if qo_out is None:
                 qo_out = cur_qo_out
@@ -885,6 +921,14 @@ class Adapter(torch.nn.Module):
         audio_mask: torch.Tensor,
         text_mask: torch.Tensor,
     ):
+        if self.text_embedder.weight.device != x.device:
+            self.text_embedder = self.text_embedder.to(x.device)
+        if self.audio_embedder.weight.device != x.device:
+            self.audio_embedder = self.audio_embedder.to(x.device)
+        if self.video_embedder.weight.device != x.device:
+            self.video_embedder = self.video_embedder.to(x.device)
+        if self.rope.bands.device != coords_mapping.device:
+            self.rope = self.rope.to(coords_mapping.device)
         rope = self.rope(coords_mapping)
         output_x = torch.zeros(x.shape[0], self.config.hidden_size, device=x.device, dtype=x.dtype)
         # 确保输入到线性层的数据类型与参数类型一致
@@ -1106,6 +1150,15 @@ class DiTModel(torch.nn.Module):
             gpu_manager=gpu_manager,
         )
         x = ModalityDispatcher.inv_permute(x, inv_permute_mapping)
+
+        if self.final_norm_video.weight.device != x.device:
+            self.final_norm_video = self.final_norm_video.to(x.device)
+        if self.final_linear_video.weight.device != x.device:
+            self.final_linear_video = self.final_linear_video.to(x.device)
+        if self.final_norm_audio.weight.device != x.device:
+            self.final_norm_audio = self.final_norm_audio.to(x.device)
+        if self.final_linear_audio.weight.device != x.device:
+            self.final_linear_audio = self.final_linear_audio.to(x.device)
 
         x_video = x[video_mask].to(self.final_norm_video.weight.dtype)
         x_video = self.final_norm_video(x_video)
